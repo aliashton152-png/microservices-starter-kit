@@ -1,0 +1,257 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: microservices-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: microservices
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - microservices-network
+
+  # Kafka Broker
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: microservices-kafka
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports:
+      - "9092:9092"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server kafka:9092"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - microservices-network
+
+  # Zookeeper (required by Kafka)
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: microservices-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    networks:
+      - microservices-network
+
+  # Redis (Celery Broker & Cache)
+  redis:
+    image: redis:7-alpine
+    container_name: microservices-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - microservices-network
+
+  # User Service
+  user-service:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: user_service
+    container_name: user-service
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app
+      SERVICE_NAME: user-service
+      SERVICE_PORT: 8001
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/user_service
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
+      LOG_LEVEL: INFO
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./services/user_service:/app/services/user_service
+      - ./shared:/app/shared
+    command: python -m uvicorn services.user_service.main:app --host 0.0.0.0 --port 8001 --reload
+    networks:
+      - microservices-network
+
+  # Billing Service
+  billing-service:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: billing_service
+    container_name: billing-service
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app
+      SERVICE_NAME: billing-service
+      SERVICE_PORT: 8002
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql://postgres:postgres@postgres:5432/billing_service
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      REDIS_URL: redis://redis:6379/0
+      LOG_LEVEL: INFO
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./services/billing_service:/app/services/billing_service
+      - ./shared:/app/shared
+    command: python -m uvicorn services.billing_service.main:app --host 0.0.0.0 --port 8002 --reload
+    networks:
+      - microservices-network
+
+  # Notification Service API
+  notification-service:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: notification_service
+    container_name: notification-service
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      PYTHONPATH: /app
+      SERVICE_NAME: notification-service
+      SERVICE_PORT: 8003
+      ENVIRONMENT: development
+      DATABASE_URL: sqlite:///./notification_service.db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      REDIS_URL: redis://redis:6379/0
+      LOG_LEVEL: INFO
+    ports:
+      - "8003:8003"
+    volumes:
+      - ./services/notification_service:/app/services/notification_service
+      - ./shared:/app/shared
+    command: python -m uvicorn services.notification_service.main:app --host 0.0.0.0 --port 8003 --reload
+    networks:
+      - microservices-network
+
+  # Celery Worker for Email Tasks
+  celery-worker-email:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: notification_service
+    container_name: celery-worker-email
+    depends_on:
+      - redis
+      - kafka
+    environment:
+      PYTHONPATH: /app
+      SERVICE_NAME: notification-service
+      ENVIRONMENT: development
+      DATABASE_URL: sqlite:///./notification_service.db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      LOG_LEVEL: INFO
+    volumes:
+      - ./services/notification_service:/app/services/notification_service
+      - ./shared:/app/shared
+    command: celery -A services.notification_service.celery_app worker -l info -Q email --concurrency=2
+    networks:
+      - microservices-network
+
+  # Celery Worker for SMS Tasks
+  celery-worker-sms:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: notification_service
+    container_name: celery-worker-sms
+    depends_on:
+      - redis
+      - kafka
+    environment:
+      PYTHONPATH: /app
+      SERVICE_NAME: notification-service
+      ENVIRONMENT: development
+      DATABASE_URL: sqlite:///./notification_service.db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      LOG_LEVEL: INFO
+    volumes:
+      - ./services/notification_service:/app/services/notification_service
+      - ./shared:/app/shared
+    command: celery -A services.notification_service.celery_app worker -l info -Q sms --concurrency=2
+    networks:
+      - microservices-network
+
+  # Celery Beat Scheduler (optional - for periodic tasks)
+  celery-beat:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.service
+      args:
+        SERVICE_NAME: notification_service
+    container_name: celery-beat
+    depends_on:
+      - redis
+      - kafka
+    environment:
+      PYTHONPATH: /app
+      SERVICE_NAME: notification-service
+      ENVIRONMENT: development
+      DATABASE_URL: sqlite:///./notification_service.db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      LOG_LEVEL: INFO
+    volumes:
+      - ./services/notification_service:/app/services/notification_service
+      - ./shared:/app/shared
+    command: celery -A services.notification_service.celery_app beat -l info
+    networks:
+      - microservices-network
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  microservices-network:
+    driver: bridge
